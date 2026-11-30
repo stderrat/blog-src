@@ -481,10 +481,12 @@ to do during testing) you need to run `cloud-init clean`.
 Some helpful _cloud-init_ commands
 
 - `cloud-init status --long`: check the status of cloud init
-- `cloud-init schema --system`: check the schema deploy to a machine
+- `cloud-init schema --system`: check the schema deployed to a machine
+- `cloud-init schema --config-file network-config  --schema-type network-config`: verify a network-config file
 - `cloud-init clean`: wipe the cloud init cache
 - `cloud-init init`: run cloud-init manually
 - `cloud-init analyze show`: show which stages where actually run by cloud-init
+- `cloud-init clean -c network`: clean the network state to re-apply the config after a reboot
 
 == Creating the VM
 
