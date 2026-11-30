@@ -443,6 +443,12 @@ config:
       - type: static
         address: 10.0.0.253
         gateway: 10.0.0.1
+      - type: nameserver
+        interface: ens3
+        address:
+         - 10.0.0.1
+        search:
+          - lan.stderr.at
 ----------
 <1> we are going to use this MAC address when creating the VM
 
