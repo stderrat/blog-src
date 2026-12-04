@@ -52,6 +52,8 @@ home = [ "HTML", "RSS", "TJFeed", "NavTree"]
     page = "/:slug/"
 
 [params]
+  # Sidebar logo: true = wordmark + painted cat (images/logo-cat-*.webp), false = classic </> logo
+  logoCat = false
   themeVariant = "yaub"
   # Accent colour palette: "violet" (default), "blue" (original colours),
   # "petrol", "indigo" or "slate".
@@ -326,8 +328,11 @@ staticDir = ['themes/hugo-theme-learn/static', 'static']
 
 # Image derivatives for responsive srcset (#9)
 [imaging]
-  quality = 85
   resampleFilter = "Lanczos"
+  [imaging.jpeg]
+    quality = 85
+  [imaging.webp]
+    quality = 85
   [imaging.exif]
     disableDate = false
     disableLatLong = true
