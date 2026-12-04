@@ -1,0 +1,1143 @@
+---
+title: "[Ep.21] One Chart, Many Clusters: The New Repository Layout"
+description: "Move the cluster configuration from one chart folder per cluster to shared component charts, a catalog and one ApplicationSet per cluster, and learn where to enable, disable and configure every component for a single cluster or a group of clusters."
+date: "2026-12-03"
+doctype: book
+authors: [Thomas Jungbauer]
+type: post
+draft: true
+
+series: "GitOps Episodes"
+series_part: 21
+
+featured_image: /gitopscollection/images/logos/ep-23-gitops.png
+show_featured_image_summary: true
+show_featured_image_article: true
+featured_image_position: 50% 40%
+
+categories:
+   - OpenShift
+   - GitOps
+tags: ["Argo CD", "OpenShift GitOps", "ApplicationSet", "Matrix Generator", "Helm", "Repository Structure", "Fleet Management", "Multi-Cluster", "OpenShift", "OCP", "GitOps"]
+---
+
+:imagesdir: /gitopscollection/images/
+:icons: font
+:toc:
+
+In link:/gitopscollection/2023-12-28-gitops-repostructure/[[Ep.2\] Choosing the right Git repository structure] I described a folder structure that used for many engagements and were the base of my recommendations: every cluster gets its own folder, and inside it a complete Helm chart for every component, even if the chart for the next cluster is the same apart from one line. I liked it because one look into `clusters/management-cluster/` told me what runs on that cluster. With one management cluster and two test clusters that was fine. However, after some years I had to think about 50 clusters, and the copies started to hurt: the same `Chart.yaml` with different dependency versions, the same `values.yaml` with, for example, one changed banner text. 
+
+So it is time to rethink the current structure. In this article I compare the old approach with a new one in detail and show, for every common task, which folder and which file you have to touch: adding a cluster, enabling or disabling a component, configuring a component for one cluster or a group of clusters.
+
+The folowing article is quite long, but it is worth it, trust me :)
+
+<!--more-->
+
+== Introduction
+
+NOTE: The whole setup that is described in this article is meant for cluster configuration management. So we are dealing with one Argo CD instance that has the permissions and is responsible to deploy configurations onto the different clusters. Workload is not deployed through this Argo CD instance.
+
+The old layout is described across several episodes. If you have not read them, these are the relevant ones:
+
+. link:/gitopscollection/2023-12-28-gitops-repostructure/[[Ep.2\] Choosing the right Git repository structure]: the folders `base/` and `clusters/<cluster>/<component>/`, and why I repeated folders.
+. link:/gitopscollection/2024-04-02-configure_app_of_apps/[[Ep.4\] Configure App-of-Apps]: the `argocd-resources-manager` and the Matrix generator that walks over `clusters/management-cluster/*`.
+. link:/gitopscollection/2024-04-25-installing-compliance-operator/[[Ep.5\] Setup & Configure Compliance Operator]: why every component is an "empty" wrapper chart with dependencies.
+. link:/gitopscollection/2025-04-17-applicationset-defining-namespaces/[[Ep.13\] ApplicationSet with Matrix Generator]: the `config.json` file per folder to set the target namespace.
+
+The new layout lives in the same repository, https://github.com/tjungbauer/openshift-clusterconfig-gitops[openshift-clusterconfig-gitops^], in three new top-level folders: `fleet/`, `fleet-inventory/` and `components/`. The old folders `base/` and `clusters/` are still there and unchanged, so you can compare both side by side.
+
+NOTE: The old structure is still relevant and not „bad“. It is good for a handful of clusters. However, for a whole fleet of clustersit is time to rethink and adopt.
+
+== What Hurt in the Old Layout
+
+Let’s take a look at the old layout, with the clusters `management-cluster`, `sno` and `bm`. The following folder structure is used:
+
+[source,bash]
+----
+├── base
+│   ├── argocd-resources-manager      # values for helper-argocd: all ApplicationSets
+│   └── init_app_of_apps              # installs the app-of-apps once, that will read the argocd-resource-manager
+└── clusters                          # One folder per cluster, here: management-cluster, sno and bm
+    ├── management-cluster
+    │   ├── branding                  # complete „branding“ chart: Chart.yaml, values.yaml, config.json, templates/
+    │   ├── setup-acs                 # complete „ACS“ chart
+    │   └── ...                       # 40+ more
+    ├── sno
+    │   ├── branding                  # complete „branding“ chart, again
+    │   ├── branding-bottom
+    │   ├── cluster-welcome
+    │   └── setup-compliance-operator
+    └── bm
+        └── ...                       # the same four charts, a third time
+----
+
+For each cluster, one ApplicationSet in `base/argocd-resources-manager/values.yaml` walked over the cluster folder with a Matrix generator (Git files + List) and created one Application per sub-folder that contained a `config.json`. That worked, and it was easy to explain. You can immedaitely see which configuration a specific cluster has.
+
+However, over time, I ran into the some problems or discussions:
+
+* *Copies drift apart.* `clusters/sno/branding/values.yaml` and the branding chart of the management cluster differ in exactly one line: the banner text. Yet the whole chart is copied, and the `Chart.yaml` files already pin different versions of the same dependency (`~1.0.10` in one copy, `1.0.64` in another). A bug fix in a chart has to be applied N times.
+* *A folder is an Application.* The Git directory or file generator creates an Application for everything it finds. Rename or delete a folder by mistake and the Application is gone. There is no list of what a cluster *should* get.
+* *Hand-written ApplicationSets.* Every new cluster needs a new ApplicationSet block in `argocd-resources-manager`, with its own anchors for the cluster name and URL.
+* *A `config.json` in every folder.* link:/gitopscollection/2025-04-17-applicationset-defining-namespaces/[[Ep.13\] ApplicationSet with Matrix Generator] introduced it to set the namespace per Application. It works well, but it is one more file per component and cluster, and the namespace of a component is the same on every cluster anyway.
+* *No staged rollout of a chart.* All clusters read their copy from `main`. Testing a new chart version on one cluster first means copying the chart once more.
+* *No scalability.* The setup is good for maybe 1-5 clusters. The more clusters you want to add, to more complex or confusing it will get. The goal is to keep it simple.
+
+== The New Layout at a Glance
+
+The idea is simple: **keep the immediate visiblity of what is installed on which cluster but also take care that a chart exists exactly once**. This brings back a **components** folders I used at the very beginning of my GitOps journey: A cluster only selects the components it needs and adds the values that differ.
+
+[source,bash]
+----
+├── fleet <1>
+│   ├── init_app_of_apps <2>
+│   └── applicationsets
+│       └── values.yaml <3>
+├── components <4>
+│   ├── branding
+│   ├── cluster-welcome
+│   ├── setup-acs
+│   ├── setup-compliance-operator
+│   └── ...
+└── fleet-inventory
+    ├── catalog.yaml <5>
+    ├── groups <6>
+    │   └── demo
+    │       ├── global.yaml
+    │       └── <component>.yaml
+    ├── management-cluster <7>
+    │   ├── cluster.yaml
+    │   └── values
+    │       ├── global.yaml
+    │       ├── setup-acs.yaml
+    │       └── ...
+    ├── sno
+    │   ├── cluster.yaml
+    │   └── values
+    │       ├── branding.yaml
+    │       └── cluster-welcome.yaml
+    ├── bm
+    │   └── ...
+    └── waves <8>
+        └── acm-policies
+----
+<1> The entry point of the fleet. It replaces `base/` for the new layout.
+<2> Installed once with Helm during initial setup. It creates exactly one Application: `fleet-applicationsets`.
+<3> The values for `helper-argocd`: one AppProject and one ApplicationSet per cluster.
+<4> One Helm chart per component, at the top level of the repository. The chart's `values.yaml` holds the defaults.
+<5> The catalog of all components the fleet knows, with their target namespace and, optionally, a pinned Git revision. A new chart? Add it here.
+<6> Values that apply to a group of clusters, for example all production clusters.
+<7> One folder per cluster: `cluster.yaml` selects the components, `values/` contains only the values of this cluster.
+<8> Plain manifests that are not components themselves, for example the ACM policies used by `wave-acm-policy-management`.
+
+The effect is best seen on the small clusters: `clusters/sno/` contained five folders with four complete charts. `fleet-inventory/sno/` contains one `cluster.yaml` with four lines of components that shall be deployed and two value files for individual configuration.
+
+The following table compares both layouts:
+
+[cols="2,3,3",options="header"]
+|===
+|Topic |Old layout (`base/`, `clusters/`) |New layout (`fleet/`, `fleet-inventory/`, `components/`)
+
+|Entry point
+|`base/init_app_of_apps` -> Application `argocd-resources-manager`
+|`fleet/init_app_of_apps` -> Application `fleet-applicationsets`
+
+|Chart of a component
+|Copied into every cluster folder
+|Exists once in `components/<component>/`
+
+|What a cluster gets
+|Every sub-folder with a `config.json`
+|The keys below `components:` in `fleet-inventory/<cluster>/cluster.yaml`
+
+|Target namespace
+|`config.json` per folder and cluster
+|Once per component in `fleet-inventory/catalog.yaml`
+
+|Cluster-specific values
+|Edit the copied `values.yaml`
+|`fleet-inventory/<cluster>/values/<component>.yaml`, only the differences
+
+|Values for many clusters
+|Not possible, copy them
+|`fleet-inventory/groups/<group>/<component>.yaml`
+
+|Disable a component
+|Delete or rename the folder (or remove `config.json`)
+|`enabled: false` in `cluster.yaml`
+
+|Disable a cluster
+|`enabled: false` on its ApplicationSet
+|`active: false` in `cluster.yaml`
+
+|Typo in a component name
+|Silently creates or removes an Application
+|The ApplicationSet of this cluster fails with an error
+
+|Chart version per cluster
+|Not possible without another copy
+|`revision` in `catalog.yaml`, overridable per cluster
+
+|Application name
+|`<targetCluster>-<folder>`, e.g. `in-cluster-setup-acs`
+|`cfg-<cluster folder>-<component>`, e.g. `cfg-management-cluster-setup-acs`
+
+|Secrets
+|A `SealedSecret` template in the copied chart
+|Encrypted values in the cluster's value file, rendered by `helper-sealed-secrets`
+|===
+
+== How the New ApplicationSet Works
+
+Everything is driven by one ApplicationSet per cluster, called `cluster-config-<cluster>`. All of them are rendered by `helper-argocd` from `fleet/applicationsets/values.yaml`. Before we look at the tasks, it helps to understand how this ApplicationSet turns three YAML files into Applications.
+
+// DIAGRAM: generator chain of one ApplicationSet. Left: cluster.yaml and catalog.yaml go into the inner Matrix (Step 1 + Step 2). Middle: the List generator with elementsYaml (Step 3) turns every selected component into one element (app, targetCluster, namespace, revision). Right: one Application per element with two sources: components/<app> (chart) and the value files from main ($values). Animated: the flow from the files over the generators to the Applications.
+
+=== Step 1 and 2: Read the Cluster and the Catalog
+
+The inner Matrix generator combines two Git file generators:
+
+.fleet/applicationsets/values.yaml (excerpt)
+[source,yaml]
+----
+catalog_generator: &catalog
+  git:
+    repoURL: *repourl
+    revision: *branch
+    pathParamPrefix: catalogFile # <1>
+    files:
+      - path: fleet-inventory/catalog.yaml
+
+applicationsets:
+  cluster-config-sno:
+    <<: *common # <2>
+    generatormatrix:
+      - matrix:
+          generators:
+            - git: # <3>
+                repoURL: *repourl
+                revision: *branch
+                files:
+                  - path: fleet-inventory/sno/cluster.yaml
+            - *catalog # <4>
+      - *components # <5>
+----
+<1> Both Git generators would write the parameter `path`. With the prefix, the catalog's path ends up in `.catalogFile.path` and `.path` still belongs to `cluster.yaml`.
+<2> Everything that is the same for all clusters (Application template, sources, labels) is defined once in the anchor `common`.
+<3> Step 1: reads `cluster.yaml`. Its keys become parameters: `.clusterName`, `.group`, `.active`, `.components`. `.path.basename` is the folder name, here `sno`.
+<4> Step 2: reads `catalog.yaml`, which adds `.catalog`.
+<5> Step 3: the List generator that creates one element per component, see below.
+
+The outer Matrix combines the result of the inner Matrix with the List generator. Argo CD allows exactly this one level of nesting, so do not try to add another generator level.
+
+=== Step 3: One Element per Selected Component
+
+The List generator uses `elementsYaml`: a Go template that is rendered with the parameters of Step 1 and 2 and must produce a YAML list. This is where the logic lives:
+
+.fleet/applicationsets/values.yaml (excerpt, comments shortened)
+[source,yaml]
+----
+components_generator: &components
+  list:
+    elementsYaml: |
+      {{- if dig "active" true $ }} # <1>
+      {{- range $name, $cfg := .components }} # <2>
+      {{- if not (hasKey $.catalog $name) }} # <3>
+      {{- fail (printf "component %s of cluster %s is not in fleet-inventory/catalog.yaml" $name $.path.basename) }}
+      {{- end }}
+      {{- $c := $cfg | default dict }} # <4>
+      {{- $base := get $.catalog $name }}
+      {{- if dig "enabled" true $c }} # <5>
+      - app: {{ $name }}
+        targetCluster: {{ $.clusterName }}
+        namespace: {{ get $base "namespace" }} # <6>
+        revision: {{ dig "revision" (dig "revision" "main" $base) $c | quote }} # <7>
+      {{- end }}
+      {{- end }}
+      {{- end }}
+----
+<1> A cluster with `active: false` produces an empty list, so no Application at all. Default: `true`.
+<2> Loop over all keys below `components:` in `cluster.yaml`.
+<3> A component that is not in the catalog stops the ApplicationSet of this cluster with an error. Without this check, a typo would silently drop the component and Argo CD would delete its Application.
+<4> `setup-acs:` without a value is `null`. It is treated like `setup-acs: {}`.
+<5> A component with `enabled: false` is skipped. Default: `true`.
+<6> The namespace comes from the catalog, not from the cluster.
+<7> The Git revision of the chart: the cluster wins over the catalog, the catalog wins over `main`.
+
+For `sno`, the rendered list looks like this:
+
+[source,yaml]
+----
+- app: branding
+  targetCluster: sno
+  namespace: default
+  revision: "main"
+- app: branding-bottom
+  targetCluster: sno
+  namespace: default
+  revision: "main"
+- app: cluster-welcome
+  targetCluster: sno
+  namespace: default
+  revision: "main"
+- app: setup-compliance-operator
+  targetCluster: sno
+  namespace: openshift-compliance
+  revision: "main"
+----
+
+=== The Application Template
+
+Every element becomes one Application. This is the relevant part of the ApplicationSet as `helper-argocd` renders it (I ran `helm template` against the values file):
+
+.Rendered ApplicationSet cluster-config-sno (excerpt)
+[source,yaml]
+----
+spec:
+  syncPolicy:
+    preserveResourcesOnDeletion: true # <1>
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error # <2>
+  template:
+    metadata:
+      name: "cfg-{{ .path.basename }}-{{ .app }}" # <3>
+      labels:
+        app: "{{ .app }}"
+        cluster: "{{ .clusterName }}"
+        group: "{{ .group }}" # <4>
+      annotations:
+        argocd.argoproj.io/manifest-generate-paths: "/components/{{ .app }};/fleet-inventory/groups/{{ .group }};/fleet-inventory/{{ .path.basename }}" # <5>
+    spec:
+      project: "{{ .clusterName }}" # <6>
+      sources:
+        - repoURL: https://github.com/tjungbauer/openshift-clusterconfig-gitops.git
+          path: "components/{{ .app }}" # <7>
+          targetRevision: "{{ .revision }}"
+          helm:
+            ignoreMissingValueFiles: true # <8>
+            valueFiles:
+              - "$values/fleet-inventory/groups/{{ .group }}/global.yaml"
+              - "$values/fleet-inventory/groups/{{ .group }}/{{ .app }}.yaml"
+              - "$values/fleet-inventory/{{ .path.basename }}/values/global.yaml"
+              - "$values/fleet-inventory/{{ .path.basename }}/values/{{ .app }}.yaml"
+            releaseName: "{{ .app | trunc 53 | trimSuffix \"-\" }}"
+        - repoURL: https://github.com/tjungbauer/openshift-clusterconfig-gitops.git
+          targetRevision: "main" # <9>
+          ref: values
+      destination:
+        name: '{{ .targetCluster }}'
+        namespace: '{{ .namespace }}'
+----
+<1> If an Application disappears from the generator output, Argo CD deletes the Application but keeps its objects on the cluster. This is cluster configuration; a typo must not remove an IngressController or an identity provider.
+<2> Rendered by `helper-argocd` by default. Every parameter used in the template must exist, which means every `cluster.yaml` **must** define `group:`.
+<3> `cfg-sno-branding`, `cfg-management-cluster-setup-acs` ... The prefix avoids collisions with Applications from other ApplicationSets.
+<4> The labels make filtering easy: `-l cluster=sno` or `-l app=setup-acs` across all clusters. The `group` label is also prepared for Progressive Syncs, which are not enabled (see "Things to Keep in Mind").
+<5> Only commits that touch these paths invalidate the manifest cache of this Application. Without the annotation, every commit refreshes all Applications of the repository. See link:/gitopscollection/2026-03-27-openshift-gitops-performance-tuning/[[Ep.16\] Tuning OpenShift GitOps for performance at scale].
+<6> One AppProject per cluster, named like the cluster in Argo CD.
+<7> The chart of the component, shared by all clusters.
+<8> Every value file layer is optional. A cluster without `values/branding.yaml` simply uses the defaults.
+<9> The value files always come from `main`, even if the chart itself is pinned to a tag.
+
+// TODO(verify): manifest-generate-paths with multi-source Applications in Argo CD 3.5 (behaviour for the $values source).
+
+There is deliberately **no `syncPolicy.automated`** in the template. Every component Application is synced manually, as before. The old Application name pattern `<targetCluster>-<folder>` is gone, because with one ApplicationSet per cluster, the cluster folder is the better prefix.
+
+=== The Order of the Value Files
+
+Helm merges the value files in the order they are listed, the last one wins. Including the chart's own `values.yaml`, there are five layers:
+
+[cols="1,3,3",options="header"]
+|===
+|# |File |Use it for
+
+|1
+|`components/<component>/values.yaml`
+|Defaults that are valid for every cluster
+
+|2
+|`fleet-inventory/groups/<group>/global.yaml`
+|Values that every component of a group needs (passed to *every* chart)
+
+|3
+|`fleet-inventory/groups/<group>/<component>.yaml`
+|One component, all clusters of a group (e.g. all `prod` clusters)
+
+|4
+|`fleet-inventory/<cluster>/values/global.yaml`
+|Values that every component of one cluster needs (passed to *every* chart)
+
+|5
+|`fleet-inventory/<cluster>/values/<component>.yaml`
+|One component, one cluster
+|===
+
+Two Helm rules matter here: maps are merged key by key, **lists are replaced as a whole**. More on this in Step 5.
+
+== Where Do I Change What?
+
+This is the table I would print and pin next to the screen. The steps below explain each line.
+
+[cols="3,4,2",options="header"]
+|===
+|I want to ... |File |Step
+
+|Add a new cluster
+|`fleet/applicationsets/values.yaml` (AppProject + ApplicationSet), `fleet-inventory/<cluster>/cluster.yaml`
+|2
+
+|Install a component on a cluster
+|`fleet-inventory/<cluster>/cluster.yaml`, below `components:`
+|3
+
+|Remove a component from one cluster
+|`fleet-inventory/<cluster>/cluster.yaml`: `enabled: false`
+|4
+
+|Change a setting on one cluster
+|`fleet-inventory/<cluster>/values/<component>.yaml`
+|5
+
+|Change a setting on a group of clusters
+|`fleet-inventory/groups/<group>/<component>.yaml` and `group:` in `cluster.yaml`
+|6
+
+|Change a setting on all clusters
+|`components/<component>/values.yaml`
+|5
+
+|Add a secret for one cluster
+|`fleet-inventory/<cluster>/values/<component>.yaml`, below `helper-sealed-secrets.secrets`
+|7
+
+|Add a completely new component
+|`components/<component>/`, `fleet-inventory/catalog.yaml`, `cluster.yaml`
+|8
+
+|Test a new chart version on one cluster
+|`revision` in `fleet-inventory/catalog.yaml` and `cluster.yaml`
+|9
+
+|Switch off all Applications of a cluster
+|`fleet-inventory/<cluster>/cluster.yaml`: `active: false`
+|10
+|===
+
+== Prerequisites
+
+* An OpenShift cluster with OpenShift GitOps installed, see link:/gitopscollection/2024-02-02-setup-argocd/[[Ep.3\] Setup OpenShift GitOps/Argo CD].
+* The managed clusters registered in Argo CD, either with `argocd cluster add` or through ACM as described in link:/gitopscollection/2026-10-23-acm-gitops-push-pull-agent/[[Ep.19\] ACM and OpenShift GitOps: push, pull and the Argo CD Agent].
+* The Sealed Secrets controller on every cluster that needs secrets (in my repository it is still deployed by the `sealed-secrets` ApplicationSet in `base/argocd-resources-manager`).
+* The command line tools `oc`, `helm`, `argocd`, `kubeseal` and `yq`.
+* A fork of the repository, if you want to follow along. Replace the repository URL in `fleet/` with your own.
+
+== Step 1: Install the Fleet Entry Point
+
+The entry point works like the old `base/init_app_of_apps`: a small Helm chart, installed once, that creates a single Application. This Application, `fleet-applicationsets`, renders `helper-argocd` with `fleet/applicationsets/values.yaml` and thereby creates the AppProjects and ApplicationSets.
+
+.fleet/init_app_of_apps/values.yaml
+[source,yaml]
+----
+helper-argocd:
+  applications:
+    fleet-applicationsets:
+      enabled: true
+      server: https://kubernetes.default.svc
+      namespace: {}
+      project: default
+      description: "Creates one ApplicationSet per cluster of fleet-inventory"
+      labels:
+        category: fleet
+      syncPolicy:
+        autosync_enabled: true # <1>
+        syncpolicy_prune: true
+        syncpolicy_selfheal: true
+      multiple_sources:
+        - repoUrl: https://github.com/tjungbauer/openshift-clusterconfig-gitops
+          targetRevision: main
+          ref: values
+        - repoUrl: "https://charts.stderr.at/"
+          chart: helper-argocd
+          targetRevision: 2.0.48 # <2>
+          helm:
+            default_values_file: $values/fleet/applicationsets/values.yaml # <3>
+  general:
+    server: dummy
+----
+<1> Only this one Application syncs automatically, so a new cluster entry in the values file becomes an ApplicationSet without a manual sync. The component Applications created by the ApplicationSets do not sync automatically.
+<2> 2.0.48 or newer is required for the nested Matrix generator and the value file options used here.
+<3> The values file with all AppProjects and ApplicationSets.
+
+// TODO(thomas): fleet/README.md says "Nothing syncs automatically, on no level" and asks for a manual "argocd app sync fleet-applicationsets", but the values file enables autosync for fleet-applicationsets. Decide which one is intended and align the text above.
+
+Install it with Helm:
+
+[source,bash]
+----
+helm upgrade --install --dependency-update --namespace openshift-gitops \
+  --values fleet/init_app_of_apps/values.yaml \
+  fleet-app-of-apps fleet/init_app_of_apps
+----
+
+Then check the result:
+
+[source,bash]
+----
+oc get appprojects.argoproj.io,applicationsets.argoproj.io -n openshift-gitops
+----
+
+Expected output (abbreviated):
+
+[source]
+----
+NAME                                 AGE
+appproject.argoproj.io/bm            1m
+appproject.argoproj.io/in-cluster    1m
+appproject.argoproj.io/sno           1m
+
+NAME                                                           AGE
+applicationset.argoproj.io/cluster-config-bm                   1m
+applicationset.argoproj.io/cluster-config-management-cluster   1m
+applicationset.argoproj.io/cluster-config-sno                  1m
+----
+// TODO(thomas): replace with real output from the lab (the default AppProject and the old ApplicationSets will show up as well).
+
+The AppProjects get sync wave 1, the ApplicationSets sync wave 5, so the project exists before the first Application refers to it.
+
+== Step 2: Add a New Cluster
+
+Adding a cluster means three edits. As an example, I add a cluster `edge-01` that belongs to a group `prod`.
+
+=== 2a: Register the Cluster in Argo CD
+
+The name the cluster has in Argo CD is the one you use in `clusterName`. The hub cluster itself is called `in-cluster`.
+
+[source,bash]
+----
+argocd cluster add <kube-context-of-edge-01> --name edge-01
+----
+
+If ACM imports the cluster into Argo CD (GitOpsCluster), the name is the name of the ManagedCluster.
+
+=== 2b: Create the Cluster Folder
+
+.fleet-inventory/edge-01/cluster.yaml
+[source,yaml]
+----
+---
+clusterName: edge-01 # <1>
+group: prod # <2>
+active: false # <3>
+
+components: # <4>
+  branding: {}
+  branding-bottom: {}
+  cluster-welcome: {}
+  setup-compliance-operator: {}
+----
+<1> Must be exactly the name in Argo CD. It is used as destination and as AppProject name. The folder name is free, it only appears in the Application names (`cfg-edge-01-...`).
+<2> Required, because the ApplicationSet runs with `missingkey=error`. It points to `fleet-inventory/groups/prod/`. The folder does not have to exist.
+<3> Keep it `false` until the cluster is registered and the AppProject exists. No Application is created, so an unknown cluster does not produce errors.
+<4> The components this cluster gets. Every key must exist in `catalog.yaml`.
+
+=== 2c: Add the AppProject and the ApplicationSet
+
+In `fleet/applicationsets/values.yaml`, add the cluster to `argocd_projects` and copy one entry below `applicationsets:`. Thanks to the anchors, an entry is only nine lines:
+
+.fleet/applicationsets/values.yaml (additions)
+[source,yaml]
+----
+argocd_projects:
+  # ... existing projects
+  - name: edge-01 # <1>
+    enabled: true
+
+applicationsets:
+  # ... existing ApplicationSets
+  cluster-config-edge-01: # <2>
+    <<: *common
+    generatormatrix:
+      - matrix:
+          generators:
+            - git:
+                repoURL: *repourl
+                revision: *branch
+                files:
+                  - path: fleet-inventory/edge-01/cluster.yaml # <3>
+            - *catalog
+      - *components
+----
+<1> Same name as `clusterName`.
+<2> The key becomes the name of the ApplicationSet.
+<3> The only line that really differs between clusters.
+
+WARNING: The AppProjects rendered by `helper-argocd` allow every source repository, every destination and every cluster-scoped resource (`'*'`). That is fine for a lab. In production, restrict at least `destinations` to the cluster of the project and `sourceRepos` to your repositories.
+
+Commit and push. `fleet-applicationsets` creates the AppProject and the ApplicationSet. Now set `active: true` in `cluster.yaml`, push again and check:
+
+[source,bash]
+----
+argocd app list -l cluster=edge-01
+----
+
+Expected output: four Applications `cfg-edge-01-branding`, `cfg-edge-01-branding-bottom`, `cfg-edge-01-cluster-welcome` and `cfg-edge-01-setup-compliance-operator`, all `OutOfSync`, because nothing syncs automatically.
+// TODO(thomas): paste real output.
+
+At this point the cluster uses the chart defaults for every component. Only add value files where the cluster differs (Step 5).
+
+=== Why One ApplicationSet per Cluster?
+
+I could have used a single ApplicationSet with a Git file generator over `fleet-inventory/*/cluster.yaml`. I decided against it for two reasons:
+
+* *Blast radius.* A broken `cluster.yaml` (or a component that is not in the catalog) stops only the ApplicationSet of that cluster. The other 49 clusters keep working. `catalog.yaml` is still shared, so be careful there.
+* *Moving clusters one by one.* When a cluster is moved to the Argo CD Agent (link:/gitopscollection/2026-01-14-argocd-agent/[[Ep.15\]]), its ApplicationSet changes, the others do not.
+
+The price is the nine lines per cluster in the fleet values file.
+
+== Step 3: Install a Component on a Cluster
+
+Add the component to `cluster.yaml`. That is all, as long as the component is already in the catalog and the defaults are fine for this cluster:
+
+.fleet-inventory/sno/cluster.yaml
+[source,yaml]
+----
+clusterName: sno
+group: demo
+active: true
+
+components:
+  branding: {}
+  branding-bottom: {}
+  cluster-welcome: {}
+  setup-compliance-operator: {}
+  setup-file-integrity-operator: {} # <1>
+----
+<1> New: the File Integrity Operator with the defaults from `components/setup-file-integrity-operator/values.yaml`.
+
+After the push, a new Application `cfg-sno-setup-file-integrity-operator` appears. Sync it:
+
+[source,bash]
+----
+argocd app sync cfg-sno-setup-file-integrity-operator
+----
+
+Components that depend on others are documented with `needs` in the catalog, for example `setup-openshift-logging` needs `setup-loki-operator` and `setup-openshift-data-foundation`. Argo CD does not evaluate `needs`: sync the components in this order yourself.
+
+CAUTION: Check the chart defaults before you add a component. During the migration I moved the values of the management cluster into `fleet-inventory/management-cluster/values/` for many components (for example `setup-acs`, `cert-manager`, `idp`), and their chart `values.yaml` is empty. On a new cluster, such a component renders nothing or fails until you add a value file. Components like `branding` or `setup-compliance-operator` still carry usable defaults.
+
+// TODO(thomas): decide whether the empty defaults stay like that or whether generic defaults should move back into the charts.
+
+== Step 4: Disable a Component on One Cluster
+
+There are two ways, and the result is the same:
+
+.fleet-inventory/sno/cluster.yaml
+[source,yaml]
+----
+components:
+  branding: {}
+  branding-bottom:
+    enabled: false # <1>
+  cluster-welcome: {}
+  setup-compliance-operator: {}
+----
+<1> `enabled` accepts only a boolean. Default: `true`.
+
+Or delete the line. I prefer `enabled: false`, because the next person sees that the component was removed on purpose.
+
+The Application `cfg-sno-branding-bottom` is deleted. Because of `preserveResourcesOnDeletion: true`, **the objects stay on the cluster**: the bottom banner is still there, Argo CD just does not manage it any more. To really remove the objects, either
+
+* delete them manually after the Application is gone, or
+* before you disable the component, sync it with a value file that disables everything (most of my charts have an `enabled` switch per feature), and then disable it.
+
+I chose this default on purpose: for cluster configuration, I would rather clean up by hand than lose an identity provider because of a typo.
+
+== Step 5: Configure a Component for One Cluster
+
+This is the most common task, and the main reason for the new layout. Create `fleet-inventory/<cluster>/values/<component>.yaml` and put **only the keys that differ** from the chart defaults into it.
+
+=== Example: A Different Banner
+
+The defaults in `components/branding/values.yaml` define a red top banner:
+
+.components/branding/values.yaml (excerpt)
+[source,yaml]
+----
+generic-cluster-config:
+  console:
+    console_banners:
+      topbanner:
+        enabled: true
+        text: 'Management Cluster Test Banner'
+        location: BannerTop
+        color: "#FFFFFF"
+        backgroundcolor: '#FF0000'
+      bottombanner:
+        enabled: false
+        # ...
+----
+
+For `sno`, only the text changes:
+
+.fleet-inventory/sno/values/branding.yaml
+[source,yaml]
+----
+---
+# Values for this cluster only. Overrides components/branding/values.yaml
+generic-cluster-config:
+  console:
+    console_banners:
+      topbanner:
+        text: 'SNO Cluster Test Banner'
+----
+
+You can check the result locally before you push, with the same value files in the same order as Argo CD:
+
+[source,bash]
+----
+helm template branding components/branding \
+  -f fleet-inventory/sno/values/branding.yaml | grep -A8 'kind: ConsoleNotification'
+----
+
+Expected output:
+
+[source,yaml]
+----
+kind: ConsoleNotification
+metadata:
+  name: "topbanner"
+  ...
+spec:
+  text: "SNO Cluster Test Banner"
+  location: "BannerTop"
+  color: "#FFFFFF"
+  backgroundColor: "#FF0000"
+----
+
+The text comes from the cluster file, everything else (colour, location, `enabled`) from the chart defaults. That is the map merge.
+
+=== Example: Enable or Disable a Feature Inside a Component
+
+Most components consist of several features, each with its own `enabled` switch. To show the bottom banner on `sno` as well, set the switch in the cluster file:
+
+.fleet-inventory/sno/values/branding.yaml
+[source,yaml]
+----
+generic-cluster-config:
+  console:
+    console_banners:
+      topbanner:
+        text: 'SNO Cluster Test Banner'
+      bottombanner:
+        enabled: true # <1>
+----
+<1> Text, colours and link come from the defaults in the chart.
+
+The same pattern works for the other components, for example `helper-status-checker.enabled: false` to skip the operator status check, or `compliance-operator-full-stack.compliance.scansettingbinding.tailored.enabled: true` to use the tailored profile.
+
+=== Example: Lists Are Replaced, Not Merged
+
+The Compliance Operator chart defines two profiles as a list:
+
+.components/setup-compliance-operator/values.yaml (excerpt)
+[source,yaml]
+----
+compliance-operator-full-stack:
+  compliance:
+    scansettingbinding:
+      enabled: true
+      profiles:
+        - name: ocp4-cis-node
+          kind: Profile
+        - name: ocp4-cis
+          kind: Profile
+----
+
+If a cluster should only scan `ocp4-cis`, you cannot "remove" one list item. You have to repeat the complete list as it should look:
+
+.fleet-inventory/sno/values/setup-compliance-operator.yaml
+[source,yaml]
+----
+---
+compliance-operator-full-stack:
+  compliance:
+    scansettingbinding:
+      profiles: # <1>
+        - name: ocp4-cis
+          kind: Profile
+----
+<1> Replaces the whole list from the chart defaults.
+
+[source,bash]
+----
+helm template c components/setup-compliance-operator \
+  -f fleet-inventory/sno/values/setup-compliance-operator.yaml | grep -A10 'kind: ScanSettingBinding'
+----
+
+The rendered ScanSettingBinding contains only `ocp4-cis`. This is also why newer charts in the repository, like `helper-sealed-secrets`, use maps instead of lists: a value file can add one entry without repeating all the others.
+
+=== Example: A Component With No Defaults at All
+
+`cluster-welcome` (a link in the help menu of the console) has no defaults. The template only renders when `href` is set:
+
+.components/cluster-welcome/templates/consolelink.yaml
+[source,yaml]
+----
+{{- if .Values.href }}
+apiVersion: console.openshift.io/v1
+kind: ConsoleLink
+metadata:
+  name: bootstrapped-by-gitops
+spec:
+  href: {{ .Values.href | quote }}
+  location: HelpMenu
+  text: {{ .Values.text | quote }}
+{{- end }}
+----
+
+.fleet-inventory/sno/values/cluster-welcome.yaml
+[source,yaml]
+----
+---
+href: https://github.com/tjungbauer/openshift-clusterconfig-gitops/tree/main/fleet-inventory/sno
+text: "sno: configured by OpenShift GitOps"
+----
+
+In the old layout, this was a plain `consolelink.yaml` copied into every cluster folder with a hard-coded text. Now it is a chart with one template, and each cluster brings two lines.
+
+=== Changing a Setting for All Clusters
+
+Edit `components/<component>/values.yaml`. Every cluster that does not override the key gets the change. Before you push, search for overrides:
+
+[source,bash]
+----
+grep -rl 'console_banners' fleet-inventory/*/values/branding.yaml fleet-inventory/groups/*/branding.yaml
+----
+
+== Step 6: Configure a Group of Clusters
+
+Groups sit between "all clusters" and "one cluster". Typical groups are stages (`dev`, `test`, `prod`), regions or hardware types. A cluster belongs to exactly one group, set in `cluster.yaml`:
+
+.fleet-inventory/edge-01/cluster.yaml
+[source,yaml]
+----
+clusterName: edge-01
+group: prod
+----
+
+Then put the values into `fleet-inventory/groups/prod/`:
+
+.fleet-inventory/groups/prod/branding.yaml
+[source,yaml]
+----
+---
+# All production clusters: green banner, no "test" in the text
+generic-cluster-config:
+  console:
+    console_banners:
+      topbanner:
+        text: 'PRODUCTION'
+        backgroundcolor: '#3E8635'
+----
+
+A single production cluster can still override the group, because the cluster file comes later:
+
+.fleet-inventory/edge-01/values/branding.yaml
+[source,yaml]
+----
+---
+generic-cluster-config:
+  console:
+    console_banners:
+      topbanner:
+        text: 'PRODUCTION - edge-01' # <1>
+----
+<1> Text from the cluster, colour from the group, everything else from the chart.
+
+To see the full merge locally, pass all layers in the order Argo CD uses:
+
+[source,bash]
+----
+helm template branding components/branding \
+  -f fleet-inventory/groups/prod/branding.yaml \
+  -f fleet-inventory/edge-01/values/branding.yaml
+----
+
+In my repository, `sno` and `bm` are in the group `demo` and the management cluster in `management`. Neither group has value files yet. They are prepared, not used.
+
+WARNING: `global.yaml` (of a group or of a cluster) is passed to **every** component chart of that cluster. Only put keys there that every chart can live with. Never put a sub-chart key like `generic-cluster-config:` into it: `branding`, `branding-bottom`, `idp` and `generic-clusterconfig` all use that sub-chart, and suddenly four Applications render the same objects.
+
+== Step 7: Secrets per Cluster
+
+A SealedSecret can only be decrypted by the controller it was sealed for. In the old layout, each copied chart had its own `SealedSecret` template with the encrypted values hard-coded. With a shared chart, this no longer works: the encrypted data must move into the values of the cluster.
+
+The components that need secrets have the small chart `helper-sealed-secrets` as a dependency:
+
+.components/idp/Chart.yaml (excerpt)
+[source,yaml]
+----
+dependencies:
+  - name: helper-sealed-secrets
+    version: 1.0.0
+    repository: https://charts.stderr.at/
+  # ... tpl, helper-operator, helper-status-checker, generic-cluster-config
+----
+
+It renders one `SealedSecret` per entry below `helper-sealed-secrets.secrets`. The key is the name of the Secret. A cluster without such values renders no SealedSecret at all.
+
+First, fetch the public certificate of the target cluster's controller:
+
+[source,bash]
+----
+oc --context <edge-01> -n sealed-secrets get secret \
+  -l sealedsecrets.bitnami.com/sealed-secrets-key=active \
+  -o jsonpath='{.items[0].data.tls\.crt}' | base64 -d > ~/.bitnami/edge-01.pem
+----
+
+Then encrypt the value. `--raw` produces only the encrypted string, which fits directly into the value file. Name and namespace must match the Secret, because the default scope is `strict`:
+
+[source,bash]
+----
+kubeseal --raw --cert ~/.bitnami/edge-01.pem \
+  --namespace openshift-config --name htpasswd-secret \
+  --from-file=users.htpasswd
+----
+
+Put the output into the cluster's value file:
+
+.fleet-inventory/edge-01/values/idp.yaml
+[source,yaml]
+----
+---
+# Sealed for edge-01 only. Seal again for every other cluster.
+helper-sealed-secrets:
+  secrets:
+    htpasswd-secret: # <1>
+      namespace: openshift-config # <2>
+      encryptedData:
+        htpasswd: AgB3x... # <3>
+----
+<1> Name of the Secret.
+<2> Required.
+<3> Output of `kubeseal --raw`.
+
+The chart also supports `type`, `syncwave`, `enabled`, `additionalLabels` and `additionalAnnotations` per secret.
+
+IMPORTANT: The encrypted values in `fleet-inventory/management-cluster/values/` only work on the management cluster. Never copy them to another cluster's file, they will not decrypt there. Every cluster needs its own sealed values.
+
+// TODO(thomas): idp and generic-clusterconfig both render the SealedSecret htpasswd-secret on the management cluster (already the case in the old layout). Decide which component owns it and remove it from the other.
+
+== Step 8: Add a Completely New Component
+
+Three files:
+
+. Create the chart in `components/<component>/`. Its `values.yaml` holds defaults that make sense for most clusters.
+. Add it to the catalog with its target namespace.
+. Select it in the `cluster.yaml` of every cluster that needs it.
+
+.fleet-inventory/catalog.yaml (addition)
+[source,yaml]
+----
+catalog:
+  # ...
+  setup-gatekeeper: # <1>
+    namespace: openshift-gatekeeper-system # <2>
+    needs: ["cert-manager"] # <3>
+----
+<1> Must be the folder name in `components/`.
+<2> The destination namespace of the Application. For components that only create cluster-scoped objects or several namespaces, `default` is fine: the charts create their namespaces themselves, there is no `CreateNamespace` in the template.
+<3> Documentation only. Argo CD does not read it.
+
+// TODO(verify): example component and namespace are illustrative only; replace with a component that really exists in the repository or remove the "needs" example.
+
+The order matters only in one direction: a component in the catalog that no cluster selects is harmless. A component selected in a `cluster.yaml` that is missing in the catalog stops the ApplicationSet of that cluster:
+
+[source]
+----
+component setup-gatekeper of cluster sno is not in fleet-inventory/catalog.yaml
+----
+
+You find this message in the status conditions of the ApplicationSet:
+
+[source,bash]
+----
+oc get applicationset cluster-config-sno -n openshift-gitops \
+  -o jsonpath='{.status.conditions[?(@.type=="ErrorOccurred")].message}'
+----
+
+// TODO(verify): exact condition type and message format in Argo CD 3.5, and that existing Applications of the cluster are left untouched while the generator fails.
+
+== Step 9: Roll Out a New Chart Version Cluster by Cluster
+
+With one chart for all clusters, a change to `components/branding/` hits every cluster at the next sync. For changes that are not trivial, the catalog can pin a chart to a Git revision, and a single cluster can override it.
+
+. Pin the component for all clusters to the current state with a tag:
++
+[source,bash]
+----
+git tag branding/1.0.0
+git push origin branding/1.0.0
+----
++
+.fleet-inventory/catalog.yaml
+[source,yaml]
+----
+  branding:
+    namespace: default
+    revision: branding/1.0.0
+----
+. Change the chart on `main`, then tag the new version:
++
+[source,bash]
+----
+git tag branding/2.0.0
+git push origin branding/2.0.0
+----
+. Let only the test cluster use the new version:
++
+.fleet-inventory/sno/cluster.yaml
+[source,yaml]
+----
+components:
+  branding:
+    revision: branding/2.0.0
+----
+. Sync `cfg-sno-branding` and verify.
+. Move the catalog to `branding/2.0.0` and remove the override from `sno`.
+
+IMPORTANT: Only the chart is pinned. The value files always come from `main` (the second source with `ref: values`). If the new chart version needs new values, make sure the old version still renders with them, or add the values only after the catalog has moved.
+
+This is not a full promotion process. If you need pull requests per stage and gates, look at link:/gitopscollection/2026-10-27-gitops-promoter/[[Ep.21\] GitOps Promoter].
+
+== Step 10: Switch Off a Whole Cluster
+
+.fleet-inventory/bm/cluster.yaml
+[source,yaml]
+----
+clusterName: bm
+group: demo
+active: false # <1>
+----
+<1> The List generator returns an empty list: all Applications `cfg-bm-*` are deleted, their objects stay on the cluster.
+
+Use this when a cluster is decommissioned, temporarily unreachable or not yet registered in Argo CD. To remove the ApplicationSet itself, delete its entry in `fleet/applicationsets/values.yaml` (and the AppProject).
+
+== Migrating From clusters/ to fleet-inventory/
+
+If you used the old layout, this is the procedure I followed for every component.
+
+. *Move the chart once.* Take the most complete copy, usually the one of the management cluster, and move it to `components/<component>/`. Remove `config.json`, `README.md.gotmpl` and the generated `README.md` if you do not need them. Run `helm dependency update` so that all clusters now use the same dependency versions.
+. *Split the values.* Decide what is a sensible default for every cluster (stays in the chart's `values.yaml`) and what is specific to the source cluster (goes to `fleet-inventory/<cluster>/values/<component>.yaml`). If you are unsure, start like I did: move the whole `values.yaml` of the management cluster into its value file and leave the chart defaults empty. You can move defaults back into the chart later.
+. *Diff the other copies.* For every other cluster that had a copy, `diff` its `values.yaml` against the defaults. What differs goes into that cluster's value file, the rest can be dropped.
++
+[source,bash]
+----
+diff clusters/sno/branding/values.yaml components/branding/values.yaml
+----
+. *Move secrets.* Replace `templates/*-sealed-secret.yaml` with the `helper-sealed-secrets` dependency and move the encrypted data into the cluster's value file (Step 7).
+. *Add the namespace* from `config.json` to `catalog.yaml`.
+. *Convert plain manifests.* Folders without a chart, such as the old `cluster-welcome`, become a small chart with templates and values.
+. *Hand over ownership.* Disable the old ApplicationSet for this cluster in `base/argocd-resources-manager/values.yaml` (`enabled: false`). Because it has `preserveResourcesOnDeletion: true`, the old Applications disappear but the objects stay. Then set `active: true` in the new `cluster.yaml` and sync the new Applications one by one. Review the diff of every Application before you sync: the Helm release name changes (`releaseName` is now the component name), so labels like `app.kubernetes.io/instance` change as well.
+
+WARNING: Never let the old and the new ApplicationSet manage the same cluster at the same time. Two Applications that own the same objects fight each other, and Argo CD shows a `SharedResourceWarning`. The same applies to the AppProject of `in-cluster`: create it in `base/` *or* in `fleet/`, not in both.
+
+// TODO(verify): resource tracking method of the instance (annotation is the default since Argo CD 3.0); with label tracking, also check that Application names stay below 63 characters.
+// TODO(thomas): did the old sno/bm clusters keep their ACM bootstrap (local Argo CD, pull model with clusters/<cluster>/bootstrap) or are they now managed from the hub only? Add one paragraph on that switch.
+
+== Validating in CI
+
+The new layout has one weakness that I want to be very clear about: `ignoreMissingValueFiles: true` means that a misnamed value file is **not** an error. If you create `fleet-inventory/sno/values/brandig.yaml`, Argo CD simply ignores it and the cluster keeps the defaults. Nobody notices until someone asks why the banner is still red.
+
+This script catches the mistakes that Argo CD does not report:
+
+.scripts/check-fleet.sh
+[source,bash]
+----
+#!/usr/bin/env bash
+# Checks fleet-inventory/ for mistakes Argo CD would not report.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+catalog=$(yq -r '.catalog | keys | .[]' fleet-inventory/catalog.yaml)
+rc=0
+
+# 1. Every catalog entry needs a chart in components/
+for c in $catalog; do
+  [[ -f "components/$c/Chart.yaml" ]] || { echo "catalog: $c has no chart in components/"; rc=1; }
+done
+
+# 2. Every value file must belong to a catalog entry (or be global.yaml)
+for f in fleet-inventory/*/values/*.yaml fleet-inventory/groups/*/*.yaml; do
+  [[ -e "$f" ]] || continue
+  name=$(basename "$f" .yaml)
+  [[ "$name" == "global" ]] && continue
+  grep -qx "$name" <<< "$catalog" || { echo "$f: no component '$name' in catalog.yaml"; rc=1; }
+done
+
+# 3. Every component selected in a cluster.yaml must exist in the catalog
+for f in fleet-inventory/*/cluster.yaml; do
+  for c in $(yq -r '.components | keys | .[]' "$f"); do
+    grep -qx "$c" <<< "$catalog" || { echo "$f: component '$c' not in catalog.yaml"; rc=1; }
+  done
+done
+
+exit $rc
+----
+
+With a typo in a file name:
+
+[source,bash]
+----
+./scripts/check-fleet.sh
+----
+
+[source]
+----
+fleet-inventory/sno/values/brandig.yaml: no component 'brandig' in catalog.yaml
+----
+
+// TODO(verify): tested with the Python yq wrapper 4.4.5; also test with mikefarah yq v4 (the one usually found in CI images).
+
+A good second check is `helm template` for every cluster and component with the same value file order, so that a broken value file fails in the pull request and not in Argo CD.
+
+// TODO(thomas): add the GitHub Actions job if you put this into the repository's linting workflow.
+
+== Things to Keep in Mind
+
+* *`group` is mandatory.* The ApplicationSet runs with `missingkey=error`. A `cluster.yaml` without `group:` breaks the ApplicationSet of that cluster.
+* *Misnamed value files are silent.* See the CI section above.
+* *`global.yaml` reaches every chart.* Keep it small and free of sub-chart keys.
+* *Lists are replaced.* Repeat the complete list in an override.
+* *Disabled means unmanaged, not removed.* `enabled: false`, removing a key and `active: false` all leave the objects on the cluster.
+* *Nothing syncs automatically.* `needs` in the catalog is documentation. You sync in the right order.
+* *The catalog is shared.* A broken `catalog.yaml` affects all clusters. Review changes to it carefully.
+* *Only one level of nested generators.* The Matrix-in-Matrix construction uses the one level Argo CD allows. Do not add another generator level.
+* *Progressive Syncs are prepared, not enabled.* Every Application carries the label `group`, so a `RollingSync` strategy (for example `dev` before `prod`) could select on it. I did not enable it because the ApplicationSet controller would then trigger syncs itself, and I want manual syncs for cluster configuration.
+* *AppProjects are wide open.* Restrict them before you use this in production.
+* *Argo CD Agent.* In managed mode, `clusterName` must be the agent name, the Application template needs `metadata.namespace`, and the AppProjects need `sourceNamespaces` and destinations matching the agent. I have not switched yet.
+
+// TODO(verify): Argo CD Agent requirements listed above against the OpenShift GitOps 1.22 documentation.
+
+== Summary
+
+The old layout optimised for one question: "What runs on this cluster?" The answer was the folder listing. The new layout still answers that question with one file, `fleet-inventory/<cluster>/cluster.yaml`, but it answers two more that became important at fleet scale: "How does this cluster *differ* from the others?" (the files in `values/`) and "Where do I fix a chart?" (exactly one place in `components/`).
+
+What you give up is a bit of directness. A value now comes from up to five files, and you need `helm template` with the right order to see the result. In exchange, adding a cluster is one `cluster.yaml` and nine lines in the fleet values, and a typo in a component name stops one ApplicationSet instead of deleting an Application.
+
+So, do I still stand by "Why the repeating folders?" from Ep.2? For three clusters, maybe. For anything beyond that, no.
+
+// TODO(thomas): personal closing thoughts, and what comes next (Argo CD Agent migration of the fleet? Progressive Syncs?).
+
+== References
+
+* https://github.com/tjungbauer/openshift-clusterconfig-gitops[GitHub: openshift-clusterconfig-gitops^]
+* https://github.com/tjungbauer/helm-charts/tree/main/charts/helper-argocd[GitHub: helper-argocd Helm chart^]
+* https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Matrix/[Argo CD: Matrix Generator^]
+* https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-List/[Argo CD: List Generator^]
+* https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Git/[Argo CD: Git Generator^]
+* https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/GoTemplate/[Argo CD: Go Template^]
+* https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Application-Deletion/[Argo CD: Application Pruning & Resource Deletion^]
+* https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Progressive-Syncs/[Argo CD: Progressive Syncs^]
+* https://argo-cd.readthedocs.io/en/stable/user-guide/multiple_sources/[Argo CD: Multiple Sources for an Application^]
+* https://argo-cd.readthedocs.io/en/stable/operator-manual/high_availability/#manifest-paths-annotation[Argo CD: Manifest Paths Annotation^]
+* https://github.com/bitnami-labs/sealed-secrets[GitHub: Sealed Secrets^]
+// TODO(verify): Red Hat OpenShift GitOps 1.22 documentation links for ApplicationSets and the Argo CD Agent.
