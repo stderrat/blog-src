@@ -28,7 +28,7 @@ OUT_CSS = THEME / "css" / "fontawesome-subset.min.css"
 
 # Icon class -> which font family (override heuristics)
 BRANDS = {"github", "java", "microsoft", "redhat", "opensuse", "suse"}
-REGULAR = {"clock", "calendar-alt", "calendar"}  # far uses these in theme
+REGULAR = {"clock", "calendar-alt", "calendar", "bookmark"}  # far uses these in theme
 
 
 def load_icons() -> list[str]:

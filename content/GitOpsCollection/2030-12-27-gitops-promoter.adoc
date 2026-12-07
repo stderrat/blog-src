@@ -10,7 +10,7 @@ draft: true
 series: "GitOps Episodes"
 series_part: 21
 
-featured_image: /gitopscollection/images/logos/ep-21-gitops.png
+featured_image: /gitopscollection/images/logos/ep-2000-gitops.png
 show_featured_image_summary: true
 show_featured_image_article: true
 featured_image_position: 50% 40%
@@ -33,7 +33,7 @@ gate is closed and guarded by a small knight cat holding a wax seal, waiting for
 in the tower, cool cyan and violet magic on the road. Labels on wooden signs above the three gates: "DEV", "TEST", "PROD".
 ////
 
-:imagesdir: /gitopscollection/images/
+:imagesdir: /gitopscollection/images/xxxxxxx
 :icons: font
 :toc:
 

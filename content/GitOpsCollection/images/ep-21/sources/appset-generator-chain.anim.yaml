@@ -1,0 +1,33 @@
+# Animation for appset-generator-chain.drawio.svg
+# Edit the diagram in draw.io, save, then (from the grimoire root):
+#   python3 scripts/drawio_blog_svg.py <dir>/appset-generator-chain.drawio.svg --title "…"
+#   python3 ~/Desktop/workspaces/Blogs/Blog-Source/scripts/animate-svg.py <dir>/appset-generator-chain.anim.yaml
+# Blocks always visible, only the flow along the arrows moves (STYLE.md).
+source: appset-generator-chain.drawio.svg
+output: ../appset-generator-chain-animated.svg
+standalone: ../appset-generator-chain-animated-standalone.svg
+dots:
+- along: flow-cluster-inner
+  at: 0.2
+  dur: 1.4
+  color: '#0F766E'
+- along: flow-catalog-inner
+  at: 0.2
+  dur: 1.4
+  color: '#0F766E'
+- along: flow-inner-list
+  at: 0.8
+  dur: 1.4
+  color: '#0F766E'
+- along: flow-list-app
+  at: 1.4
+  dur: 1.4
+  color: '#C2410C'
+- along: flow-app-chart
+  at: 2.0
+  dur: 1.4
+  color: '#4B5563'
+- along: flow-app-values
+  at: 2.0
+  dur: 1.4
+  color: '#4B5563'
