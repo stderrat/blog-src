@@ -1,7 +1,7 @@
 ---
 title: "[Ep.22] Rendered Manifests with the Argo CD Source Hydrator"
 description: "Enable the Argo CD Source Hydrator (Technology Preview in OpenShift GitOps 1.22), let Argo CD commit the rendered YAML of every environment to its own Git branch and deploy exactly that, with a GitHub App and branch protection."
-date: "2026-12-08"
+date: "2026-12-13"
 doctype: book
 authors: [Thomas Jungbauer]
 type: post
