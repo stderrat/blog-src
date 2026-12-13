@@ -1,16 +1,16 @@
 ---
-title: "[Ep.21] GitOps Promoter: Environment Promotion with Pull Requests"
+title: "[Ep.22] GitOps Promoter: Environment Promotion with Pull Requests"
 description: "Set up the GitOps Promoter (Technology Preview in OpenShift GitOps 1.22) with the Argo CD Source Hydrator and promote a first application across three clusters."
-date: "2026-10-27"
+date: "2030-10-27"
 doctype: book
 authors: [Thomas Jungbauer]
 type: post
 draft: true
 
 series: "GitOps Episodes"
-series_part: 21
+series_part: 22
 
-featured_image: /gitopscollection/images/logos/ep-2000-gitops.png
+featured_image: /gitopscollection/images/logos/ep-22-gitops.png
 show_featured_image_summary: true
 show_featured_image_article: true
 featured_image_position: 50% 40%
@@ -23,7 +23,7 @@ tags: ["Argo CD", "OpenShift GitOps", "GitOps Promoter", "Source Hydrator", "Ren
 
 ////
 Featured image prompt (Gemini). Prepend the style block from claude/featured-image-prompts.md.
-Output: PNG, 2:1, scale to 1600 x 800 px, save as ep-21-gitops.png
+Output: PNG, 2:1, scale to 1600 x 800 px, save as ep-22-gitops.png
 
 A wizard cat in a deep blue starry robe stands at a tall lectern in a stone tower and writes into one large
 open book whose pages glow with cyan runes. From the book a brass clockwork scribe copies the text onto three
@@ -56,7 +56,7 @@ The branches in the repository have clear roles:
 The GitOps Promoter opens a pull request from every `-next` branch to its active branch and merges it once all configured checks are green. These checks are called *commit statuses*. The most important one is `argocd-health`, which the Promoter maintains itself by watching the Argo CD Applications. A change goes to test only after dev reports healthy, and to prod only after test is healthy.
 
 .Promotion flow with GitOps Promoter
-image::ep-21/gitops-promoter-flow.png?width=1000px[Promotion flow from the DRY branch via hydrated -next branches and pull requests to three clusters]
+image::ep-22/gitops-promoter-flow.png?width=1000px[Promotion flow from the DRY branch via hydrated -next branches and pull requests to three clusters]
 
 What I like about this approach:
 
@@ -96,7 +96,7 @@ My lab looks like this:
 * A *GitHub* repository called `promoter-demo` and a GitHub App that is used by both Argo CD and the Promoter.
 
 .Lab setup
-image::ep-21/gitops-promoter-lab.png?width=1000px[Hub cluster with OpenShift GitOps, a GitHub repository and three target clusters]
+image::ep-22/gitops-promoter-lab.png?width=1000px[Hub cluster with OpenShift GitOps, a GitHub repository and three target clusters]
 
 The push model makes things easy here. All three Argo CD Applications live on the hub, in the same place as the Promoter. The Promoter can read their health status directly and needs no access to the target clusters.
 

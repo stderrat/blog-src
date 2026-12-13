@@ -1,0 +1,13 @@
+# Animation for hydration-flow.svg - regenerate with (from Blog-Source):
+#   python3 scripts/animate-svg.py content/GitOpsCollection/images/ep-22/sources/hydration-flow.anim.yaml
+# Blocks always visible, only the flow along the arrows moves (hydration teal, sync orange).
+# Same speed for every dot: dur = path length / 120 px/s (lengths 128, 197, 167, 128, 905, 78 px).
+source: hydration-flow.svg
+output: ../hydration-flow-animated.svg
+dots:
+  - { along: flow-main-reposerver,         at: 0.2, dur: 1.07, color: "#0F766E" }
+  - { along: flow-reposerver-controller,   at: 0.8, dur: 1.64, color: "#0F766E" }
+  - { along: flow-controller-commitserver, at: 1.4, dur: 1.39, color: "#0F766E" }
+  - { along: flow-commitserver-envdev,     at: 2.0, dur: 1.07, color: "#0F766E" }
+  - { along: flow-envdev-controller,       at: 2.6, dur: 7.54, color: "#C2410C" }
+  - { along: flow-controller-workload,     at: 3.2, dur: 0.65, color: "#C2410C" }

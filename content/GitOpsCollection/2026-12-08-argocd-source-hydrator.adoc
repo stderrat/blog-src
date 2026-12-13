@@ -1,0 +1,566 @@
+---
+title: "[Ep.22] Rendered Manifests with the Argo CD Source Hydrator"
+description: "Enable the Argo CD Source Hydrator (Technology Preview in OpenShift GitOps 1.22), let Argo CD commit the rendered YAML of every environment to its own Git branch and deploy exactly that, with a GitHub App and branch protection."
+date: "2026-12-08"
+doctype: book
+authors: [Thomas Jungbauer]
+type: post
+draft: false
+series: "GitOps Episodes"
+series_part: 22
+
+featured_image: /gitopscollection/images/logos/ep-22-gitops.png
+show_featured_image_summary: true
+show_featured_image_article: true
+featured_image_position: 50% 40%
+
+categories:
+   - OpenShift
+   - GitOps
+tags: ["Argo CD", "OpenShift GitOps", "Source Hydrator", "Rendered Manifests", "Commit Server", "GitHub App", "Kustomize", "Helm", "OpenShift", "OCP", "GitOps"]
+---
+
+:imagesdir: /gitopscollection/images/
+:icons: font
+:toc:
+
+At the end of the last article link:/gitopscollection/2026-12-07-one-chart-many-clusters-new-repository-layout/[[Ep.21\] One Chart, Many Clusters] I admitted one weakness of the new (fleet management) layout: a value can come from up to five files, and you need `helm template` with the right order of value files to see what will actually land on the cluster. But how do you see this **before** Argo CD shows you the diff? I get the same question very often: _"I have this change. What exactly will change on the cluster when I now merge this pull request?"_ With Helm and Kustomize the answer usually is "we will see after the push is done and the YAML has been rendered".
+
+The Argo CD *Source Hydrator* changes that. Argo CD renders the manifests itself, commits the plain YAML of every environment to its own Git branch and deploys only from there. OpenShift GitOps 1.22 ships it as **Technology Preview**. In this article I enable it on the default Argo CD instance, prepare a GitHub repository with a GitHub App and branch protection, and hydrate a small Helm chart into a dev and a prod branch.
+
+<!--more-->
+
+== The Idea Behind the Source Hydrator
+
+Without the hydrator, the repo-server renders Helm or Kustomize on the fly whenever Argo CD refreshes the Application. You can look at the result in the UI or with `argocd app diff`, and with manual sync you can even review it before it is applied. But the rendered YAML never ends up in Git: it is not part of the pull request, it has no history, and the same commit can render differently after a Helm, Kustomize or Argo CD upgrade.
+
+With the hydrator, Argo CD renders the "dry" source and commits the result as plain YAML into Git.
+This implements the *rendered manifests pattern*. Two kinds of configuration live in the repository:
+
+* The *dry source*: what you write and review. Kustomize bases and overlays, Helm charts with their value files. In this article that is the branch `main`.
+* The *hydrated manifests*: the fully rendered YAML, one folder per Application, on a separate branch per environment, for example `environment/dev`. Nobody edits them by hand. These branches should be protected.
+
+With the hydrator, the work is split into two parts:
+
+. *Hydration*: the application-controller notices a new commit on the dry branch, lets the repo-server render it and hands the result to a new component, the *commit server*. The commit server commits the YAML to the hydrated branch and pushes it.
+. *Sync*: Argo CD deploys the hydrated branch, just like any other plain YAML source.
+
+pass:[{{< animated-svg src="ep-22/hydration-flow-animated.svg" title="Argo CD renders the dry source, the commit server pushes the result to environment/dev, and the cluster is synced from that branch" >}}]
+
+Why bother with hydration? Two reasons might be considered:
+
+* *You see the real diff.* A new chart version, a changed Kustomize base or a different value file shows up as a plain YAML diff on the environment branch. Reviewers no longer have to render things manually.
+* *What is in Git is what is deployed.* Rendering happens once per dry commit, and the result is stored. You have the history and everything that Git brings with it.
+
+=== Support Status
+
+WARNING: In OpenShift GitOps 1.22 the Source Hydrator is a **Technology Preview** feature.
+
+---
+
+== Prerequisites
+
+* OpenShift GitOps *1.22*.
+* A GitHub account or organisation where you can create a repository, a GitHub App and a ruleset.
+* `oc`, `git`, `helm` and optionally the `argocd` and `gh` CLI on your workstation.
+* The cluster can reach `github.com` and `api.github.com` on port 443, directly or through the cluster-wide proxy.
+
+NOTE: This will work with other Git services as well, but I could not test them.
+
+---
+
+== Step 1: Enable the Source Hydrator
+
+The feature is switched on in the `ArgoCD` resource. with a single `enabled` flag. Besides that we configure the `commitServer` which commits the hydrated result back to Git. We configure the server with the environment variable `ARGOCD_HYDRATOR_ENABLED`. This simply tells the UI that hydration is enabled and shows the hydration status. 
+
+Modify the Argo CD resource and add the following items:
+
+[source,yaml,role=linenums]
+----
+...
+spec:
+  sourceHydrator:
+    enabled: true # <1>
+  commitServer: # <2>
+    logLevel: info
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+  server:
+    env:
+      - name: ARGOCD_HYDRATOR_ENABLED
+        value: "true"
+...
+----
+<1> Deploys the commit server and enables the hydrator in the application-controller.
+<2> Optional, It accepts log level and format, resources, environment variables, labels, annotations and init containers.
+
+Verify that the commit server is running:
+
+[source,bash,role=linenums]
+----
+oc get argocd openshift-gitops -n openshift-gitops -o jsonpath='{.status.commitServer}{"\n"}'
+oc get pods -n openshift-gitops | grep commit-server
+----
+
+== Step 2: The GitHub App
+
+Argo CD needs to *write* to the repository now. A **GitHub App** is the cleanest option: it is installed on single repositories, it gets short-lived tokens, and no personal account is involved. A fine-grained personal access token of a machine user or a deploy key with write access works as well.
+
+Create the repository `hydrator-demo` (default branch `main`) first. I made it public and you can review it https://github.com/tjungbauer/hydrator-demo[here^]: it contains nothing but a demo chart.
+The ruleset we are going to create in Step 3 only work on public repositories when you have a Github free account.
+
+After you have selected or created the repository, create the app under *(Personal) Settings → Developer settings → GitHub Apps → New GitHub App*:
+
+[cols="1,2",options="header"]
+|===
+|Field|Value
+
+|GitHub App name
+| For example: <your-account>-argocd-hydrator
+
+|Homepage URL
+|https://github.com/<your-account>/hydrator-demo
+
+|Webhook
+|Disabled (uncheck *Active*)
+
+|Repository permissions
+|*Contents*: Read and write. *Metadata*: Read-only (set automatically).
+
+|Where can this GitHub App be installed?
+|Only on this account
+|===
+
+Then:
+
+. You must generate a private key and save the `.pem` file.
+. Note the *App ID* from the *General* page of the app.
+. Install the app into your account (click **Install app** on the left sidebar and select only the `hydrator-demo` repository). The *Installation ID* is the number at the end of the URL of the installation settings page.
+
+Store the values in variables, as we need them several times in the next sections:
+
+[source,bash,role=linenums]
+----
+export GH_ORG=<your-github-account>
+export GH_REPO=hydrator-demo
+export GH_APP_ID=<app-id>
+export GH_APP_INSTALLATION_ID=<installation-id>
+export GH_APP_SLUG=<app-name>
+export GH_APP_KEY=~/Downloads/<your-app>.private-key.pem
+----
+
+=== Who Is the Author of a Hydrated Commit?
+
+By default the hydrated commits are authored by `Argo CD <argo-cd@example.com>`. I personally prefer to see the app in the Git history. Every GitHub App has a bot user, and its noreply address is built from the bot user ID and the app name.
+
+The following command requires *gh* command and looks up the ID. Then we patch the ArgoCD resource in the `openshift-gitops` namespace with some extra configuration:
+
+[source,bash,role=linenums]
+----
+BOT_ID=$(gh api "/users/${GH_APP_SLUG}%5Bbot%5D" --jq .id)
+
+oc patch argocd openshift-gitops -n openshift-gitops --type merge -p "
+spec:
+  extraConfig: <1>
+    commit.author.name: \"${GH_APP_SLUG}[bot]\"
+    commit.author.email: \"${BOT_ID}+${GH_APP_SLUG}[bot]@users.noreply.github.com\"
+"
+----
+<1> `extraConfig` adds keys to the ConfigMap `argocd-cm`. The commit server reads `commit.author.name` and `commit.author.email` from there.
+
+== Step 3: The Dry Source and the Branch Layout
+
+For the test I am using a small, non-complex application. It is an Apache httpd with a ConfigMap, packaged as a Helm chart with one value file per environment and one default values file. Clone the empty repository and create the following files in the `main` branch:
+
+TIP: The complete chart is in my repository https://github.com/tjungbauer/hydrator-demo[tjungbauer/hydrator-demo^]. You can copy the files from there, but you still need your *own* repository: Argo CD pushes the hydrated branches into it, so it must be one your GitHub App is installed on.
+
+[source,bash,role=linenums]
+----
+hydrator-demo/ # (branch main)
+└── apps/hello/
+    ├── Chart.yaml
+    ├── values.yaml
+    ├── values-dev.yaml
+    ├── values-prod.yaml
+    └── templates/
+        ├── configmap.yaml
+        └── deployment.yaml
+----
+
+.apps/hello/Chart.yaml
+[source,yaml,role=linenums]
+----
+apiVersion: v2
+name: hello
+description: Small demo application for the Argo CD Source Hydrator
+type: application
+version: 0.1.0
+----
+
+.apps/hello/values.yaml
+[source,yaml,role=linenums]
+----
+greeting: "hello from default"
+replicas: 1
+image: registry.access.redhat.com/ubi9/httpd-24 # <1>
+----
+<1> Fine for a lab. In real applications pin the tag or, better, the digest. More on that in <<Things to Keep in Mind>>.
+
+.apps/hello/values-dev.yaml
+[source,yaml,role=linenums]
+----
+greeting: "hello from dev"
+----
+
+.apps/hello/values-prod.yaml
+[source,yaml,role=linenums]
+----
+greeting: "hello from prod"
+replicas: 2
+----
+
+.apps/hello/templates/configmap.yaml
+[source,yaml,role=linenums]
+----
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Chart.Name }}-config
+data:
+  GREETING: {{ .Values.greeting | quote }}
+----
+
+.apps/hello/templates/deployment.yaml
+[source,yaml,role=linenums]
+----
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Chart.Name }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .Chart.Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Chart.Name }}
+    spec:
+      containers:
+        - name: httpd
+          image: {{ .Values.image }}
+          envFrom:
+            - configMapRef:
+                name: {{ .Chart.Name }}-config
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+----
+
+The resource names come from the chart name and not from `.Release.Name`. Argo CD uses the Application name as release name, so `hello-dev` and `hello-prod` would otherwise produce different object names per environment.
+
+Check that the chart renders for both environments and make sure everything is pushed to Git:
+
+[source,bash,role=linenums]
+----
+helm lint apps/hello
+helm template hello apps/hello -f apps/hello/values-dev.yaml
+helm template hello apps/hello -f apps/hello/values-prod.yaml
+----
+
+That is all on `main`. The environment branches are *not* created by hand. If a target branch does not exist, the commit server creates it as an orphan branch on the first hydration. It contains only rendered output and no history of `main`.
+
+.One repository, two kinds of branches: people change main, Argo CD writes the environment branches
+image::ep-22/branch-layout.svg[Branch main with the Helm chart and its value files, hydrated into environment/dev and environment/prod]
+
+=== Protect the Environment Branches
+
+**Argo CD should be the only one who pushes to** `environment/*`. 
+
+If someone fixes a value directly in a hydrated branch, the next hydration overwrites it, and in the meantime Git and the dry source tell two different stories. 
+
+Create a ruleset under *Repository → Settings → Rulesets → New branch ruleset*:
+
+[cols="1,2",options="header"]
+|===
+|Field|Value
+
+|Ruleset name
+|`hydrated-branches`
+
+|Enforcement status
+|Active
+
+|Bypass list
+a|
+Your GitHub App, *Always allow*. +
+We called it: <your-account>-argocd-hydrator
+
+|Target branches
+|Include by pattern: `environment/*`
+
+|Rules
+|Restrict creations, Restrict updates, Restrict deletions, Block force pushes
+|===
+
+Because the app is in the bypass list, it can still create and update the branches. Everybody else gets rejected.
+
+IMPORTANT: Rulesets and branch protection need a *public* repository, or a paid plan (GitHub Pro, Team or Enterprise) for private repositories. On GitHub Free with a private repository the ruleset dialog simply does nothing, and the API answers with `Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)`. I fell into that trap myself.
+
+== Step 4: Repository Credentials
+
+The hydrator needs *two* secrets for the same repository: one for **reading** (label value `repository`) and one for **writing** (`repository-write`). The repo-server uses the first one to read the dry source and the hydrated branches. Only the commit server uses the second one. Argo CD keeps them apart on purpose, so a read credential can never be used to push.
+
+In Step 2 we created a bunch of environment variables. We will use them now to create the two secrets including their labels:
+
+[source,bash,role=linenums]
+----
+oc create secret generic ${GH_REPO}-repository -n openshift-gitops \
+  --from-literal=type=git \
+  --from-literal=url=https://github.com/${GH_ORG}/${GH_REPO} \
+  --from-literal=githubAppID=${GH_APP_ID} \
+  --from-literal=githubAppInstallationID=${GH_APP_INSTALLATION_ID} \
+  --from-file=githubAppPrivateKey=${GH_APP_KEY}
+
+oc label secret ${GH_REPO}-repository -n openshift-gitops \
+  argocd.argoproj.io/secret-type=repository
+
+oc create secret generic ${GH_REPO}-repository-write -n openshift-gitops \
+  --from-literal=type=git \
+  --from-literal=url=https://github.com/${GH_ORG}/${GH_REPO} \
+  --from-literal=githubAppID=${GH_APP_ID} \
+  --from-literal=githubAppInstallationID=${GH_APP_INSTALLATION_ID} \
+  --from-file=githubAppPrivateKey=${GH_APP_KEY}
+
+oc label secret ${GH_REPO}-repository-write -n openshift-gitops \
+  argocd.argoproj.io/secret-type=repository-write
+----
+
+TIP: For many repositories in the same organisation, use credential templates with a URL prefix such as https://github.com/<org>  The label values are `repo-creds` and `repo-write-creds`.
+
+== Step 5: Two Hydrated Applications
+
+First we will create and label the namespaces: `hello-dev` and `hello-prod`. The default instance may only manage namespaces that carry the `managed-by` label:
+
+[source,bash,role=linenums]
+----
+for env in dev prod; do
+  oc create namespace hello-${env}
+  oc label namespace hello-${env} argocd.argoproj.io/managed-by=openshift-gitops
+done
+----
+
+NOTE: We do this by hand instead of via GitOps, since this is only a test. 
+
+Now we create the Applications. The difference from a normal Application: `spec.sourceHydrator` replaces `spec.source`.
+
+[source,bash,role=linenums]
+----
+cat <<EOF | oc apply -f -
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: hello-dev
+  namespace: openshift-gitops
+spec:
+  project: default # <1>
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: hello-dev
+  sourceHydrator:
+    drySource: # <2>
+      repoURL: https://github.com/${GH_ORG}/${GH_REPO}
+      targetRevision: main
+      path: apps/hello
+      helm:
+        valueFiles: # <3>
+          - values-dev.yaml
+    syncSource: # <4>
+      targetBranch: environment/dev
+      path: hello # <5>
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: hello-prod
+  namespace: openshift-gitops
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: hello-prod
+  sourceHydrator:
+    drySource:
+      repoURL: https://github.com/${GH_ORG}/${GH_REPO}
+      targetRevision: main
+      path: apps/hello
+      helm:
+        valueFiles:
+          - values-prod.yaml
+    syncSource:
+      targetBranch: environment/prod
+      path: hello
+  # no automated sync for prod: review the hydrated diff first # <6>
+EOF
+----
+<1> The hydrator checks both the dry and the sync repository against `sourceRepos` of the AppProject. `default` allows everything, a dedicated project must list the repository.
+<2> Where the dry source lives. Only Git is supported, not OCI. Options for Helm, Kustomize, directory or plugins go here, just like under `spec.source`.
+<3> The value file of the environment, relative to the chart folder. `values.yaml` is always used first, just like with `helm template`.
+<4> The hydrated branch that Argo CD syncs from. `syncSource.repoURL` is optional and defaults to the dry repository. Set it if you want the rendered output in a separate repository.
+<5> The folder for the rendered manifests. It is required and must not be the repository root (`""` or `.`). The hydrator never writes to the root, so a README or CI files there are safe.
+<6> Hydration still happens for prod. Only the sync waits for us.
+
+Check the hydration status of both Applications:
+
+[source,bash,role=linenums]
+----
+for app in hello-dev hello-prod; do
+  oc get application.argoproj.io ${app} -n openshift-gitops -o jsonpath='{.metadata.name}{"  "}{.status.sourceHydrator.currentOperation.phase}{"  dry="}{.status.sourceHydrator.currentOperation.drySHA}{"  hydrated="}{.status.sourceHydrator.currentOperation.hydratedSHA}{"\n"}'
+done
+----
+
+Expected output:
+
+[source]
+----
+hello-dev  Hydrated  dry=3f1c9e2...  hydrated=a84d0b7...
+hello-prod  Hydrated  dry=3f1c9e2...  hydrated=5e27c11...
+----
+
+The phase is `Hydrating` while the work is running and `Failed` if something went wrong. In that case `.status.sourceHydrator.currentOperation.message` tells you why. Both Applications point to the *same* dry commit, but each has its own hydrated commit on its own branch.
+
+`hello-dev` syncs automatically. `hello-prod` is `OutOfSync` and waits:
+
+.Both Applications are hydrated: hello-dev is synced from environment/dev, hello-prod waits for a manual sync
+image::ep-22/argocd-hydrator-hello-apps.png[Argo CD UI with hello-dev Healthy, Hydrated and Synced, and hello-prod Missing, Hydrated and OutOfSync]
+
+== Step 6: What Ended Up in Git
+
+Fetch the repository and look at the new branches:
+
+[source,bash,role=linenums]
+----
+git fetch origin
+git branch -r
+git log -1 --format='%an <%ae>%n%s' origin/environment/dev
+----
+
+Expected output:
+
+[source]
+----
+  origin/environment/dev
+  origin/environment/prod
+  origin/main
+
+hydrator-demo-bot[bot] <12345678+hydrator-demo-bot[bot]@users.noreply.github.com>
+3f1c9e2: first commit
+----
+
+In every application folder, Argo CD automatically creates:
+
+[cols="1,3",options="header"]
+|===
+|File|Content
+
+|`manifest.yaml`
+|All rendered resources of the Application. The file is completely rewritten on every hydration.
+
+|`hydrator.metadata`
+|JSON with the dry commit the output was rendered from: SHA, repository URL, author, subject, date and optional references to the code commit.
+
+|`README.md`
+|Instructions on how to reproduce the rendering from the dry commit. The text can be changed with the template `sourceHydrator.readmeMessageTemplate` in `argocd-cm`.
+|===
+
+`hydrator.metadata` is the link back from "what runs" to "who changed what". It looks similar to this:
+
+[source,json,role=linenums]
+----
+{
+  "author": "Thomas Jungbauer <thomas@example.com>",
+  "subject": "hello: dry source for dev and prod",
+  "date": "2026-12-08T10:15:42+01:00",
+  "drySha": "3f1c9e2d6b0f4c7a9e8d1b2c3a4f5e6d7c8b9a0f",
+  "repoURL": "https://github.com/<your-github-account>/hydrator-demo"
+}
+----
+
+
+== Step 7: A Real Change
+
+Let’s simulate a real change and modify the greeting for dev on the branch `main`. To do so, we simply change `apps/hello/values-dev.yaml`:
+
+[source,bash,role=linenums]
+----
+sed -i.bak 's/hello from dev/hello from dev, version 2/' apps/hello/values-dev.yaml && rm apps/hello/values-dev.yaml.bak
+----
+
+Commit and push this change to git into the `main` branch.
+
+Argo CD notices the new dry commit with the next refresh. To avoid waiting a few minutes, request an immediate hydration:
+
+[source,bash,role=linenums]
+----
+oc annotate application.argoproj.io hello-dev -n openshift-gitops argocd.argoproj.io/hydrate=normal --overwrite   # <1>
+----
+<1> `normal` hydrates only if the dry source changed, `hard` hydrates unconditionally. The controller removes the annotation when it is done.
+
+Then compare the branches:
+
+[source,bash,role=linenums]
+----
+git fetch origin
+git diff origin/environment/dev~1 origin/environment/dev -- hello/manifest.yaml
+git log --oneline -1 origin/environment/prod
+----
+
+The result should be:
+
+[source,diff]
+----
+[...]
+@@ -1,6 +1,6 @@
+ apiVersion: v1
+ data:
+-  GREETING: hello from dev
++  GREETING: hello from dev, version 2
+ kind: ConfigMap
+ metadata:
+   name: hello-config
+----
+
+=== What happened? 
+
+One changed line on `environment/dev`. Argo CD automatically updated the `manifest.yaml`. 
+
+And `environment/prod`? It has *no* new commit, because `values-prod.yaml` did not change and the chart renders the same YAML for prod as before. If the rendered output does not change, the hydrator does not commit. The history of an environment branch shows only the changes that really reach that environment.
+
+Now imagine the same with a change in a template or in `values.yaml`, or with a new version of a chart you depend on. The diff on each environment branch shows what will happen there, before anything is synced.
+
+---
+
+== Things to Keep in Mind
+
+* *Technology Preview*: officially not supported in production in OpenShift GitOps 1.22, and the API may still change.
+* *No secrets in the rendered output.* Do not combine the hydrator with tools that inject secrets during rendering, such as Helm with SOPS or the Argo CD Vault Plugin. The secrets would be committed in clear text. Use the External Secrets Operator or Sealed Secrets, which only put a reference into Git.
+* *Rendering must be deterministic.* Pin chart versions and image tags and avoid `randAlphaNum`, `now` or generated certificates in templates.
+* *One branch, one Argo CD instance.* Two instances must never hydrate into the same repository and branch.
+* *The hydrator does not clean up.* It only rewrites `manifest.yaml`. If you change `syncSource.path` or delete an Application, the old folder stays on the branch until you remove it.
+* *Project-scoped push secrets* only work if all Applications that write to the same repository and branch belong to the same AppProject. Otherwise you need a global push secret, like in this article.
+
+== Summary
+
+The Source Hydrator moves rendering from "somewhere during the sync" to "once per commit, stored in Git". Enabling it in OpenShift GitOps 1.22 takes one field in the `ArgoCD` resource. The real work is on the Git side: a write credential for Argo CD, a branch layout and a ruleset that keeps people out of the environment branches. In return you get the real YAML diff of every environment and a history that shows only the changes that actually reach it.
