@@ -603,13 +603,18 @@ The branch `environment/prod-next` appears with the first change of the rendered
 
 **Argo CD does not open the pull request** automatically, so we do it ourselves:
 
-NOTE: The GitOps Promoter can open and manage such pull requests automatically. This is something I will cover in a future article.
+NOTE: **The GitOps Promoter** can open and manage such pull requests automatically. This is something I will cover in a future article.
 
 [source,bash,role=linenums]
 ----
 gh pr create --base environment/prod --head environment/prod-next \
   --title "Promote hello to prod" --body "Rendered manifests for prod"
 ----
+
+The PR in Git now shows the rendered change. It represents the change that will reach production. This can be reviewed and merged in the usual way.
+
+.The pull request from environment/prod-next to environment/prod shows the rendered change
+image::ep-22/pull-request-prod-diff.png["GitHub pull request with the diff of hello/manifest.yaml: the greeting changes from hello from prod to hello from prod, version 2"]
 
 The pull request shows the plain YAML that will change in prod. After the merge, `hello-prod` becomes `OutOfSync` and can be synced. As the review now happens in Git, you could also enable automated sync for prod. As soon as someone reviews the pull request and merges it, the change reaches production.
 
