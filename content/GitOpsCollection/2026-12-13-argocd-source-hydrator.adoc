@@ -2,6 +2,7 @@
 title: "[Ep.22] Rendered Manifests with the Argo CD Source Hydrator"
 description: "Enable the Argo CD Source Hydrator (Technology Preview in OpenShift GitOps 1.22), let Argo CD commit the rendered YAML of every environment to its own Git branch and deploy exactly that, with a GitHub App and branch protection."
 date: "2026-12-13"
+lastmod: "2026-12-20"
 doctype: book
 authors: [Thomas Jungbauer]
 type: post
@@ -279,11 +280,12 @@ helm template hello apps/hello -f apps/hello/values-prod.yaml
 That is all on `main`. The environment branches are *not* created by hand. If a target branch does not exist, the commit server creates it as an orphan branch on the first hydration. It contains only rendered output and no history of `main`.
 
 .One repository, two kinds of branches: people change main, Argo CD writes the environment branches
-image::ep-22/branch-layout.svg[Branch main with the Helm chart and its value files, hydrated into environment/dev and environment/prod]
+image::ep-22/branch-layout.svg["Branch main with the Helm chart and its value files, hydrated into environment/dev and environment/prod"]
 
 === Protect the Environment Branches
 
-**Argo CD should be the only one who pushes to** `environment/*`. 
+**Argo CD should be the only one who pushes to** `environment/*`. In Step 8 we make one exception: `environment/prod` will then only be changed through a pull request.
+
 
 If someone fixes a value directly in a hydrated branch, the next hydration overwrites it, and in the meantime Git and the dry source tell two different stories. 
 
@@ -412,15 +414,16 @@ spec:
     syncSource:
       targetBranch: environment/prod
       path: hello
-  # no automated sync for prod: review the hydrated diff first # <6>
+  # no automated sync for prod yet: we sync manually for now and add a pull request in Step 8 <6>
 EOF
 ----
+
 <1> The hydrator checks both the dry and the sync repository against `sourceRepos` of the AppProject. `default` allows everything, a dedicated project must list the repository.
 <2> Where the dry source lives. Only Git is supported, not OCI. Options for Helm, Kustomize, directory or plugins go here, just like under `spec.source`.
 <3> The value file of the environment, relative to the chart folder. `values.yaml` is always used first, just like with `helm template`.
 <4> The hydrated branch that Argo CD syncs from. `syncSource.repoURL` is optional and defaults to the dry repository. Set it if you want the rendered output in a separate repository.
-<5> The folder for the rendered manifests. It is required and must not be the repository root (`""` or `.`). The hydrator never writes to the root, so a README or CI files there are safe.
-<6> Hydration still happens for prod. Only the sync waits for us.
+<5> The folder for the rendered manifests. It is required and must not be the repository root (`""` or `.`). In the root, the hydrator only writes its own `hydrator.metadata` and `.gitattributes`, so a README or CI files there are safe.
+<6> Hydration still happens for prod. Only the sync waits for us. In Step 8 we replace this simple gate with a pull request.
 
 Check the hydration status of both Applications:
 
@@ -444,7 +447,7 @@ The phase is `Hydrating` while the work is running and `Failed` if something wen
 `hello-dev` syncs automatically. `hello-prod` is `OutOfSync` and waits:
 
 .Both Applications are hydrated: hello-dev is synced from environment/dev, hello-prod waits for a manual sync
-image::ep-22/argocd-hydrator-hello-apps.png[Argo CD UI with hello-dev Healthy, Hydrated and Synced, and hello-prod Missing, Hydrated and OutOfSync]
+image::ep-22/argocd-hydrator-hello-apps.png["Argo CD UI with hello-dev Healthy, Hydrated and Synced, and hello-prod Missing, Hydrated and OutOfSync"]
 
 == Step 6: What Ended Up in Git
 
@@ -479,13 +482,13 @@ In every application folder, Argo CD automatically creates:
 |All rendered resources of the Application. The file is completely rewritten on every hydration.
 
 |`hydrator.metadata`
-|JSON with the dry commit the output was rendered from: SHA, repository URL, author, subject, date and optional references to the code commit.
+|JSON with the SHA of the dry commit, the repository URL and the commands that were used for the rendering.
 
 |`README.md`
 |Instructions on how to reproduce the rendering from the dry commit. The text can be changed with the template `sourceHydrator.readmeMessageTemplate` in `argocd-cm`.
 |===
 
-`hydrator.metadata` is the link back from "what runs" to "who changed what". It looks similar to this:
+A second `hydrator.metadata` is stored in the root of the branch. It also contains the author, subject and date of the dry commit, and optional references to the code commit. This file is the link back from "what runs" to "who changed what". It looks similar to this:
 
 [source,json,role=linenums]
 ----
@@ -552,6 +555,64 @@ Now imagine the same with a change in a template or in `values.yaml`, or with a 
 
 ---
 
+== Step 8: A Pull Request for Production
+
+TIP: The following section is optional.
+
+So far, the only gate for production is the manual sync. But there is another option. With `hydrateTo`, Argo CD pushes the rendered manifests to a **staging branch** instead, while it still syncs from `environment/prod`. The change reaches production when somebody merges it.
+
+.With hydrateTo, the rendered change waits in environment/prod-next until the pull request is merged
+image::ep-22/hydrate-to-pull-request.svg["Argo CD hydrates main into environment/prod-next, a pull request brings the change to environment/prod, and hello-prod is synced from there"]
+
+First, adjust the rulesets, otherwise nobody can merge the pull request:
+
+* `hydrated-branches`: exclude `environment/prod` from the target branches. `environment/prod-next` is still covered by `environment/*`.
+* Create a second ruleset `production` for `environment/prod` with the rules _Require a pull request before merging_ (allowed merge method: _Merge_), _Restrict deletions_ and _Block force pushes_. The bypass list stays empty.
+
+Then add the staging branch to `hello-prod`:
+
+[source,bash,role=linenums]
+----
+oc patch application.argoproj.io hello-prod -n openshift-gitops --type merge -p '
+spec:
+  sourceHydrator:
+    hydrateTo:
+      targetBranch: environment/prod-next # <1>
+'
+----
+<1> The staging branch. To this branch Argo CD pushes the rendered output.
+
+NOTE: `hydrateTo` only knows `targetBranch`. Repository and path are inherited from `syncSource`.
+
+Change the greeting in `apps/hello/values-prod.yaml`, push it to `main` and request the hydration:
+
+[source,bash,role=linenums]
+----
+sed -i.bak 's/hello from prod/hello from prod, version 2/' apps/hello/values-prod.yaml && rm apps/hello/values-prod.yaml.bak
+
+git commit -am "hello: new greeting for prod" && git push origin main
+
+oc annotate application.argoproj.io hello-prod -n openshift-gitops argocd.argoproj.io/hydrate=normal --overwrite
+----
+
+The branch `environment/prod-next` appears with the first change of the rendered output. 
+
+**Argo CD does not open the pull request** automatically, so we do it ourselves:
+
+NOTE: The GitOps Promoter can open and manage such pull requests automatically. This is something I will cover in a future article.
+
+[source,bash,role=linenums]
+----
+gh pr create --base environment/prod --head environment/prod-next \
+  --title "Promote hello to prod" --body "Rendered manifests for prod"
+----
+
+The pull request shows the plain YAML that will change in prod. After the merge, `hello-prod` becomes `OutOfSync` and can be synced. As the review now happens in Git, you could also enable automated sync for prod. As soon as someone reviews the pull request and merges it, the change reaches production.
+
+TIP: Use a merge commit and not a squash merge. `environment/prod-next` is a long-living branch, and squashing lets the two branches diverge.
+
+---
+
 == Things to Keep in Mind
 
 * *Technology Preview*: officially not supported in production in OpenShift GitOps 1.22, and the API may still change.
@@ -563,4 +624,4 @@ Now imagine the same with a change in a template or in `values.yaml`, or with a 
 
 == Summary
 
-The Source Hydrator moves rendering from "somewhere during the sync" to "once per commit, stored in Git". Enabling it in OpenShift GitOps 1.22 takes one field in the `ArgoCD` resource. The real work is on the Git side: a write credential for Argo CD, a branch layout and a ruleset that keeps people out of the environment branches. In return you get the real YAML diff of every environment and a history that shows only the changes that actually reach it.
+The Source Hydrator moves rendering from "somewhere during the sync" to "once per commit, stored in Git". Enabling it in OpenShift GitOps 1.22 takes one field in the `ArgoCD` resource. The real work is on the Git side: a write credential for Argo CD, a branch layout and a ruleset that keeps people out of the environment branches. For production, `hydrateTo` adds a staging branch in front of the real one. The rendered change is then reviewed and merged in a pull request before Argo CD can sync it. In return you get the real YAML diff of every environment and a history that shows only the changes that actually reach it.

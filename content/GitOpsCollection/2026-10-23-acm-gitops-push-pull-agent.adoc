@@ -31,6 +31,7 @@ For each of them I will explain what it actually is, how the data flows, and how
 
 <!--more-->
 
+NOTE: *Update December 2026:* The Argo CD Agent integration is generally available with Advanced Cluster Management 5.0. This article was written for ACM 2.17, where the Agent mode was still Technology Preview.
 
 The topic turned out to be too big for a single article, so I have split it into multiple parts and maybe I should have split into even more. This is the second part:
 
@@ -38,7 +39,7 @@ The topic turned out to be too big for a single article, so I have split it into
 . **[Ep.19] ACM and OpenShift GitOps: push, pull and the Argo CD Agent** (this article): how ACM registers clusters in Argo CD, and how to set up each of the three delivery models.
 . link:/gitopscollection/2026-10-24-acm-policies-with-gitops/[[Ep.20\] Managing ACM Policies with OpenShift GitOps]: policies as code, the PolicyGenerator, hub templates and bootstrapping Argo CD with a policy.
 
-NOTE: Everything in this series was written against **OpenShift GitOps 1.22** (Argo CD 3.5) and **Advanced Cluster Management 2.17** (Open Cluster Management). Technology Preview and GA states move quickly in both products, so check the release notes of your versions before you commit to a design.
+NOTE: Everything in this series was written against **OpenShift GitOps 1.22** (Argo CD 3.5) and **Advanced Cluster Management 2.17** (Open Cluster Management). Since **Advanced Cluster Management 5.0** the Argo CD Agent integration is generally available.
 
 NOTE: While I am using the term "Advanced Cluster Management" in this article, I am referring to the product formerly known as Open Cluster Management. Same counts for Argo CD and OpenShift GitOps.
 
@@ -1081,7 +1082,7 @@ image::ep-19/agent-argocd-application-branding-bottom-bm.png[Agent Model UI Visi
 |Status in ACM 2.17
 |GA, default
 |GA
-|Technology Preview (GA in ACM 5.0)
+|Technology Preview (GA since ACM 5.0)
 
 |Where Argo CD reconciles
 |Hub
@@ -1121,7 +1122,7 @@ image::ep-19/agent-argocd-application-branding-bottom-bm.png[Agent Model UI Visi
 |Can be mixed with push on the same hub instance
 |–
 |Yes (unless the add-on is enabled)
-|Not in the ACM 2.17 documented setup (hub controller disabled)
+|Hybrid architecture GA since OpenShift GitOps 1.22 and ACM 5.0
 |===
 
 == Summary
@@ -1129,6 +1130,8 @@ image::ep-19/agent-argocd-application-branding-bottom-bm.png[Agent Model UI Visi
 I have to admit that this article is a bit long. But I hope it gives you a good overview of the different models and how to set them up.
 
 Always keep in mind:
+
+NOTE: *Update December 2026:* The Argo CD Agent integration is generally available with Advanced Cluster Management 5.0. This article was written for ACM 2.17, where the Agent mode was still Technology Preview.
 
 * The **GitOpsCluster** is the bridge: it turns placed managed clusters into Argo CD cluster secrets and keeps the tokens rotated.
 * **Push** is the default and the easiest start: one Argo CD on the hub, full visibility, but the hub holds cluster-admin tokens for every spoke unless you use your own ManagedServiceAccount. With a huge fleet, usually greater than 20 clusters, it becomes unmanageable.
