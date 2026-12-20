@@ -567,6 +567,10 @@ image::ep-22/hydrate-to-pull-request.svg["Argo CD hydrates main into environment
 First, adjust the rulesets, otherwise nobody can merge the pull request:
 
 * `hydrated-branches`: exclude `environment/prod` from the target branches. `environment/prod-next` is still covered by `environment/*`.
++
+.Ruleset hydrated-branches: environment/* is included, environment/prod is excluded
+image::ep-22/ruleset-exclude-prod.png["GitHub ruleset target branches: environment/* is included and environment/prod is excluded"]
+
 * Create a second ruleset `production` for `environment/prod` with the rules _Require a pull request before merging_ (allowed merge method: _Merge_), _Restrict deletions_ and _Block force pushes_. The bypass list stays empty.
 
 Then add the staging branch to `hello-prod`:
